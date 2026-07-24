@@ -1,0 +1,25 @@
+# Rust (PC Host Agent)
+host_agent/target/
+**/*.rs.bk
+
+# Node Modules (Mobile Client)
+MobileClient/node_modules/
+MobileClient/yarn-error.log
+
+# React Native / Android Build Files
+MobileClient/android/.gradle/
+MobileClient/android/build/
+MobileClient/android/app/build/
+MobileClient/android/.idea/
+MobileClient/android/*.iml
+MobileClient/android/local.properties
+
+# Metro Bundler
+MobileClient/.expo/
+MobileClient/.metro-health-check
+
+# OS & IDE Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
