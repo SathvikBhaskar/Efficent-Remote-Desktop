@@ -1,5 +1,7 @@
 # Efficent Remote Desktop — Complete Project History
 
+> Historical development notes, not a verified release record. Earlier feature, security, and performance statements may not match the checked-in code. Use the [README](README.md) and the [verification record](docs/verification.md) for the current status.
+
 > A full technical chronicle of the development journey: every design decision,
 > every bug, every breakthrough, from the first line of code to the finished app.
 
