@@ -2,11 +2,14 @@
 use eframe::egui;
 use tokio_util::sync::CancellationToken;
 pub static SERVER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+static HOST_ERROR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 static BACKEND_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static SHOW_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod input_handler;
 mod pairing;
+mod startup;
 mod webrtc_server;
 pub mod boss_key;
 pub static GLOBAL_CANCEL: std::sync::OnceLock<std::sync::Mutex<Option<CancellationToken>>> = std::sync::OnceLock::new();
@@ -36,11 +39,6 @@ pub static LAST_ACTIVITY_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// Battery Optimization: Pauses the encoder when the mobile app goes into the background
 pub static STREAM_PAUSED: AtomicBool = AtomicBool::new(false);
-
-/// Multi-Monitor: Tracks the active monitor index to capture
-pub static CURRENT_MONITOR_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static CHANGE_MONITOR_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 
 pub struct MyYuvSource {
     width: usize,
@@ -151,15 +149,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         frame: &mut Frame,
         _capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if crate::CHANGE_MONITOR_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            println!("Monitor change requested, stopping capture session...");
-            _capture_control.stop();
-            return Ok(());
-        }
-
-        if !crate::SERVER_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
-            println!("Server stopped, stopping capture session...");
-            _capture_control.stop();
+        if !SERVER_RUNNING.load(Ordering::Acquire) {
             return Ok(());
         }
 
@@ -304,7 +294,9 @@ impl Default for RemoteDesktopHostApp {
 
 impl eframe::App for RemoteDesktopHostApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let is_running = SERVER_RUNNING.load(std::sync::atomic::Ordering::Relaxed);
+        let is_running = SERVER_RUNNING.load(Ordering::Acquire);
+        let ready = is_running && CAPTURE_READY.load(Ordering::Acquire);
+        let active = BACKEND_ACTIVE.load(Ordering::Acquire);
 
         // If tray requested show, make window visible
         if SHOW_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
@@ -337,16 +329,20 @@ impl eframe::App for RemoteDesktopHostApp {
             
             ui.horizontal(|ui| {
                 ui.label("Status: ");
-                if is_running {
-                    ui.label(egui::RichText::new("ONLINE").color(egui::Color32::GREEN));
+                if ready {
+                    ui.label(egui::RichText::new("Ready to pair").color(egui::Color32::GREEN));
+                } else if is_running {
+                    ui.label("Starting display capture…");
+                } else if active {
+                    ui.label("Stopping capture and closing the connection…");
                 } else {
-                    ui.label(egui::RichText::new("OFFLINE").color(egui::Color32::RED));
+                    ui.label("Stopped");
                 }
             });
 
             ui.add_space(10.0);
             
-            if is_running {
+            if ready {
                 if let Some(ip) = self.host_ip {
                     ui.label(format!("Host Tailscale IPv4: {ip}"));
                 }
@@ -357,10 +353,11 @@ impl eframe::App for RemoteDesktopHostApp {
                         self.pairing_code = None;
                     }
                 }
-            } else {
+            } else if !is_running {
                 self.pairing_code = None;
                 ui.label("Start sharing manually on your private Tailscale network.");
-                if let Some(error) = self.error {
+                let capture_error = HOST_ERROR.lock().ok().and_then(|value| *value);
+                if let Some(error) = self.error.or(capture_error) {
                     ui.label(error);
                 }
             }
@@ -377,6 +374,9 @@ impl eframe::App for RemoteDesktopHostApp {
                 }
             } else if ui.add_enabled(!BACKEND_ACTIVE.load(Ordering::Acquire), egui::Button::new("▶ START SERVER")).clicked() {
                 self.error = None;
+                if let Ok(mut error) = HOST_ERROR.lock() {
+                    *error = None;
+                }
                 if let Some(ip) = get_tailnet_ip() {
                     if let Some(code) = pairing::generate_code() {
                         match std::net::TcpListener::bind((ip, 8080)).and_then(|listener| {
@@ -392,10 +392,22 @@ impl eframe::App for RemoteDesktopHostApp {
                                     *slot = Some(token.clone());
                                     BACKEND_ACTIVE.store(true, Ordering::Release);
                                     SERVER_RUNNING.store(true, Ordering::Release);
-                                    std::thread::spawn(move || start_backend(listener, code, token));
+                                    if std::thread::Builder::new()
+                                        .name("efficient-host".to_owned())
+                                        .spawn(move || start_backend(listener, code, token))
+                                        .is_err()
+                                    {
+                                        *slot = None;
+                                        SERVER_RUNNING.store(false, Ordering::Release);
+                                        BACKEND_ACTIVE.store(false, Ordering::Release);
+                                        self.error = Some("Could not start the host worker. Try again.");
+                                    }
                                 }
                             }
-                            Err(_) => self.error = Some("Could not bind to the Tailscale interface."),
+                            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                                self.error = Some("Port 8080 is already in use. Close any other Efficient Host window.");
+                            }
+                            Err(_) => self.error = Some("Could not bind to the Tailscale interface. Check that Tailscale is connected."),
                         }
                     } else {
                         self.error = Some("Could not generate a pairing code.");
@@ -433,14 +445,16 @@ fn main() -> eframe::Result<()> {
 }
 
 fn start_backend(listener: std::net::TcpListener, code: String, cancel_token: CancellationToken) {
-    match tokio::runtime::Runtime::new() {
-        Ok(rt) => {
-            if let Err(e) = rt.block_on(async_backend(listener, code, cancel_token)) {
-                eprintln!("Host backend stopped: {e}");
-            }
+    let outcome = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(async_backend(listener, code, cancel_token)),
+        Err(_) => Err("Could not start the host runtime."),
+    };
+    if let Err(message) = outcome {
+        if let Ok(mut error) = HOST_ERROR.lock() {
+            *error = Some(message);
         }
-        Err(_) => eprintln!("Could not start the host runtime."),
     }
+    CAPTURE_READY.store(false, Ordering::Release);
     SERVER_RUNNING.store(false, Ordering::Release);
     BACKEND_ACTIVE.store(false, Ordering::Release);
 }
@@ -449,20 +463,49 @@ async fn async_backend(
     listener: std::net::TcpListener,
     code: String,
     cancel_token: CancellationToken,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), &'static str> {
     // Initialize activity time
     if let Ok(sys_time) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         LAST_ACTIVITY_TIME.store(sys_time.as_secs(), std::sync::atomic::Ordering::Relaxed);
     }
 
     if !SERVER_RUNNING.load(Ordering::Acquire) { return Ok(()); }
-    let monitors = Monitor::enumerate()?;
-    println!("Found {} monitors.", monitors.len());
-    
+    let monitors = Monitor::enumerate().map_err(|_| "Could not enumerate Windows displays.")?;
+    let target_monitor = monitors.first().cloned()
+        .ok_or("No active display found. Wake or connect a monitor and try again.")?;
     let shared_frame = std::sync::Arc::new(std::sync::Mutex::new(SharedFrameState {
         yuv: None,
         is_new: false,
     }));
+    let settings = Settings::new(
+        target_monitor,
+        CursorCaptureSettings::WithCursor,
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        std::sync::Arc::clone(&shared_frame),
+    );
+    let capture = CaptureHandler::start_free_threaded(settings)
+        .map_err(|_| "Windows could not start display capture. Unlock the desktop and try again.")?;
+    use startup::CaptureStartup;
+    let status = startup::wait_for_capture(
+        &cancel_token,
+        std::time::Duration::from_secs(12),
+        || capture.is_finished(),
+        || shared_frame.lock().is_ok_and(|frame| frame.yuv.is_some()),
+    ).await;
+    if status != CaptureStartup::Ready {
+        let stopped = capture.stop()
+            .map_err(|_| "Windows could not stop display capture. Close the host and reopen it.");
+        return stopped.and(match status {
+            CaptureStartup::Stopped => Ok(()),
+            CaptureStartup::CaptureClosed => Err("Windows display capture closed before the first frame."),
+            CaptureStartup::NoFrames => Err("No video frames arrived. Keep the Windows desktop unlocked and try again."),
+            CaptureStartup::Ready => Ok(()),
+        });
+    }
 
     // Initialize the InputHandler and wrap it in an Arc<Mutex> for thread-safe cross-task sharing
     let input_handler = std::sync::Arc::new(tokio::sync::Mutex::new(input_handler::InputHandler::new()));
@@ -478,8 +521,10 @@ async fn async_backend(
 
     // Spawn the dedicated encoder pacer thread (30 FPS heartbeat loop)
     let encoder_shared_frame = std::sync::Arc::clone(&shared_frame);
+    STREAM_PAUSED.store(false, Ordering::Release);
+    FORCE_KEYFRAME.store(true, Ordering::Release);
     let encoder_cancel = cancel_token.clone();
-    std::thread::spawn(move || {
+    let encoder_worker = std::thread::spawn(move || {
         let mut encoder: Option<openh264::encoder::Encoder> = None;
         let mut frame_count: u64 = 0;
         let target_interval_active = std::time::Duration::from_millis(33); // ~30 FPS
@@ -565,60 +610,27 @@ async fn async_backend(
         }
     });
 
-    // Start the WebRTC signaling server in a background task
-    let signaling_input_handler = std::sync::Arc::clone(&input_handler);
-    tokio::spawn(async move {
-        if let Err(e) = webrtc_server::WebRtcSignalingServer::start(listener, signaling_input_handler, code, cancel_token.clone()).await {
-            eprintln!("Signaling server failed: {}", e);
-            SERVER_RUNNING.store(false, Ordering::Release);
-            cancel_token.cancel();
-        }
-    });
+    CAPTURE_READY.store(true, Ordering::Release);
 
-    let main_shared_frame = std::sync::Arc::clone(&shared_frame);
-
-    // Block the main thread with an infinite loop to restart capture sessions upon monitor change
-    loop {
-        let active_idx = CURRENT_MONITOR_INDEX.load(std::sync::atomic::Ordering::Relaxed);
-        if !SERVER_RUNNING.load(Ordering::Acquire) { return Ok(()); }
-        
-        let monitors = match Monitor::enumerate() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Failed to enumerate monitors: {:?}. Retrying in 1s...", e);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
+    let outcome = tokio::select! {
+        _ = cancel_token.cancelled() => Ok(()),
+        result = webrtc_server::WebRtcSignalingServer::start(listener, input_handler, code, cancel_token.clone()) => {
+            result.map_err(|_| "The signaling listener stopped unexpectedly. Start sharing again.")
+        },
+        _ = async {
+            while !capture.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-        };
-        
-        if monitors.is_empty() {
-            eprintln!("No monitors found! Retrying in 1s...");
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            continue;
-        }
+        } => Err("Windows display capture ended. Unlock the desktop and start sharing again."),
+    };
 
-        let target_monitor = monitors.get(active_idx % monitors.len()).cloned().unwrap_or_else(|| monitors[0].clone());
-        println!("Targeting Monitor {} (out of {}) for capture...", active_idx % monitors.len(), monitors.len());
-
-        let settings = Settings::new(
-            target_monitor,
-            CursorCaptureSettings::WithCursor, 
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            std::sync::Arc::clone(&main_shared_frame),
-        );
-
-        match CaptureHandler::start(settings) {
-            Ok(_) => {
-                println!("Capture session ended gracefully (likely monitor switch).");
-            }
-            Err(e) => {
-                eprintln!("Capture session error: {:?}. Retrying in 1s...", e);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        }
+    CAPTURE_READY.store(false, Ordering::Release);
+    cancel_token.cancel();
+    // stop() posts a shutdown message and joins the capture thread even if the screen is idle.
+    let stopped = capture.stop().map_err(|_| "Windows could not stop display capture. Close the host and reopen it.");
+    let encoded = encoder_worker.join().map_err(|_| "The encoder stopped unexpectedly. Reopen Efficient Host.");
+    if let Some(mut slot) = VIDEO_SENDER.get().and_then(|slot| slot.lock().ok()) {
+        *slot = None;
     }
+    stopped.and(encoded).and(outcome)
 }

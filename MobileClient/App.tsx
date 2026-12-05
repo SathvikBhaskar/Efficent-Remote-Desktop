@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   StyleSheet,
   View,
@@ -41,6 +41,28 @@ export default function App() {
 
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const connectingRef = useRef(false);
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const videoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const closePeer = useCallback(() => {
+    if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current);
+    if (videoTimer.current !== null) clearTimeout(videoTimer.current);
+    reconnectTimer.current = null;
+    videoTimer.current = null;
+    const peer = peerRef.current;
+    peerRef.current = null;
+    dataChannelRef.current = null;
+    peer?.close();
+  }, []);
+
+  useEffect(() => closePeer, [closePeer]);
+
+  const disconnect = (message: string) => {
+    closePeer();
+    setRemoteStream(null);
+    setStatus(message);
+  };
+
   const connectToHost = async () => {
     if (connectingRef.current) return;
     const target = pairingTarget(hostIp, pinCode);
@@ -49,9 +71,7 @@ export default function App() {
       return;
     }
     connectingRef.current = true;
-    peerRef.current?.close();
-    peerRef.current = null;
-    dataChannelRef.current = null;
+    closePeer();
     setStatus('Connecting...');
     try {
       const pc = new RTCPeerConnection({ iceServers: [] });
@@ -64,6 +84,7 @@ export default function App() {
       const dataChannel = pc.createDataChannel('gestures');
       (dataChannel as any).onopen = () => console.log('Data channel opened!');
       (dataChannel as any).onmessage = (event: any) => {
+        if (peerRef.current !== pc) return;
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'clipboard_data') {
@@ -80,8 +101,9 @@ export default function App() {
       // IMPORTANT: event.streams[0] is unreliable with recvonly transceivers.
       // We construct the MediaStream manually from the track instead.
       (pc as any).ontrack = (event: any) => {
-        console.log('ontrack fired! kind:', event.track.kind, 'streams count:', event.streams.length);
-        if (event.track.kind === 'video') {
+        if (peerRef.current === pc && event.track.kind === 'video') {
+          if (videoTimer.current !== null) clearTimeout(videoTimer.current);
+          videoTimer.current = null;
           console.log('Got video track, building stream manually...');
           // Try streams[0] first, fall back to building our own
           if (event.streams && event.streams[0]) {
@@ -101,10 +123,20 @@ export default function App() {
       };
 
       (pc as any).onconnectionstatechange = () => {
-        console.log('Connection state:', pc.connectionState);
-        if (peerRef.current === pc && ['failed', 'closed'].includes(pc.connectionState)) {
-          setRemoteStream(null);
-          setStatus('Disconnected');
+        if (peerRef.current !== pc) return;
+        if (reconnectTimer.current !== null) {
+          clearTimeout(reconnectTimer.current);
+          reconnectTimer.current = null;
+        }
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          disconnect('Session ended. Enter the new pairing code shown on Windows.');
+        } else if (pc.connectionState === 'disconnected') {
+          // Give a brief network interruption time to recover, but don't freeze here forever.
+          reconnectTimer.current = setTimeout(() => {
+            if (peerRef.current === pc && pc.connectionState === 'disconnected') {
+              disconnect('Connection lost. Restart sharing on Windows for a new code.');
+            }
+          }, 5000);
         }
       };
 
@@ -126,6 +158,7 @@ export default function App() {
         }
       });
 
+      if (peerRef.current !== pc) return;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12000);
       const response = await fetch(target.url, {
@@ -143,7 +176,12 @@ export default function App() {
       }
 
       const answerSdp = await response.text();
-      console.log('Got SDP answer, length:', answerSdp.length);
+      if (peerRef.current !== pc) return;
+      videoTimer.current = setTimeout(() => {
+        if (peerRef.current === pc) {
+          disconnect('Windows did not send a video track. Restart sharing and try a new code.');
+        }
+      }, 15000);
 
       await pc.setRemoteDescription(new RTCSessionDescription({
         type: 'answer',
@@ -153,12 +191,7 @@ export default function App() {
       console.log('Remote description set. Waiting for track...');
 
     } catch {
-      const peer = peerRef.current;
-      peerRef.current = null;
-      dataChannelRef.current = null;
-      peer?.close();
-      setRemoteStream(null);
-      setStatus('Pairing failed. Check Tailscale and start sharing again for a new code.');
+      disconnect('Pairing failed. Wait for Ready to pair on Windows, then try a fresh code.');
     } finally {
       setPinCode('');
       connectingRef.current = false;
@@ -649,6 +682,12 @@ export default function App() {
                   showsHorizontalScrollIndicator={false}
                   horizontal={!isLandscape}
                 >
+                  <TouchableOpacity
+                    accessibilityLabel="Disconnect from Windows"
+                    onPress={() => disconnect('Disconnected. Use a new pairing code to connect again.')}
+                    style={[styles.iconButton, dynStyles.iconBtn]}>
+                    <Text style={[styles.iconText, dynStyles.iconText]}>⏏</Text>
+                  </TouchableOpacity>
                   <TouchableOpacity onPress={() => { setZoomScale(1); setZoomTx(0); setZoomTy(0); }} style={[styles.iconButton, dynStyles.iconBtn, { backgroundColor: Math.abs(zoomScale - 1) > 0.01 ? 'rgba(255, 69, 58, 0.5)' : 'rgba(255, 255, 255, 0.2)' }]}>
                     <Text style={[styles.iconText, { fontSize: isLandscape ? 14 : 16 }]}>1x</Text>
                   </TouchableOpacity>

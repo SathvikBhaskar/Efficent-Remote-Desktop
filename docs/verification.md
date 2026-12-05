@@ -10,3 +10,14 @@ Efficient is a source prototype. Automated checks do not measure screen-sharing 
 | Performance | Not measured. |
 
 Before distributing the project, verify clean Windows and Android builds, then record pairing, video, pointer, typing, stop, and a fresh reconnect on devices you control. Document the network path and review Android release signing and the signaling transport separately.
+
+
+## Manual stop/restart check
+
+On a Windows desktop and Android device you control, connect both to your private
+Tailscale network. Click **Start Server** and wait for **Ready to pair** before
+entering the code in Android. Confirm you see the desktop. Leave the screen idle,
+click **Stop Server**, and wait for **Stopped**. Start again in the same Windows
+window and use the fresh code on Android. Confirm you see the screen again.
+Repeat once while the desktop is active. Report the exact Windows status if startup
+fails; do not share a pairing code or IP in screenshots.
