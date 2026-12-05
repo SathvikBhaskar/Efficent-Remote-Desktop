@@ -121,32 +121,6 @@ impl InputHandler {
         let _ = self.enigo.scroll(amount, Axis::Vertical);
     }
 
-    pub fn launch_app(&mut self, app_name: &str) {
-        println!("Launching app: {}", app_name);
-        // Map common app names to their Windows executable names/paths
-        let cmd = match app_name.to_lowercase().as_str() {
-            "chrome" => "chrome",
-            "brave" => "brave",
-            "vscode" => "code",
-            "code" => "code",
-            "explorer" => "explorer",
-            "terminal" => "wt",
-            "powershell" => "powershell",
-            "spotify" => "spotify",
-            "whatsapp" => "whatsapp:",
-            "telegram" => "tg:",
-            _ => app_name, // Fallback: just try running it directly
-        };
-
-        match std::process::Command::new("cmd")
-            .args(["/C", "start", "", cmd])
-            .spawn()
-        {
-            Ok(_) => println!("Launched {}", cmd),
-            Err(e) => println!("Failed to launch {}: {:?}", cmd, e),
-        }
-    }
-
     pub fn toggle_boss_key(&mut self) {
         println!("Toggling Boss Key...");
         crate::boss_key::toggle_boss_key();

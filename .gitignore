@@ -23,3 +23,14 @@ MobileClient/.metro-health-check
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local credentials, signing material and generated Android JavaScript
+pin.txt
+efficent_config.txt
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+!MobileClient/android/app/debug.keystore
+MobileClient/android/app/src/main/assets/index.android.bundle

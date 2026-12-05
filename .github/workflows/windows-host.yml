@@ -1,0 +1,20 @@
+name: Windows host checks
+on:
+  push:
+    branches: [main]
+    paths: ['host_agent/**', '.github/workflows/windows-host.yml']
+  pull_request:
+    paths: ['host_agent/**', '.github/workflows/windows-host.yml']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: host_agent
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo +stable test --locked

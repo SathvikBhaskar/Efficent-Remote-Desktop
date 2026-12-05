@@ -1,5 +1,8 @@
 # Efficent Remote Desktop — Complete Project History
 
+> Historical notes only. Earlier pairing, startup, transport, and file-transfer descriptions do not apply to the current version. See the [README](README.md) for the current safety requirements.
+
+
 > Historical development notes, not a verified release record. Earlier feature, security, and performance statements may not match the checked-in code. Use the [README](README.md) and the [verification record](docs/verification.md) for the current status.
 
 > A full technical chronicle of the development journey: every design decision,
