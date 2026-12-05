@@ -24,3 +24,4 @@ jobs:
           cache-dependency-path: MobileClient/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npx --no-install tsc --noEmit
+      - run: npm test -- --runInBand

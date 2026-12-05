@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
-  SafeAreaView,
   StyleSheet,
   View,
   Text,
@@ -17,10 +16,10 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { RTCPeerConnection, RTCSessionDescription, RTCView, MediaStream } from 'react-native-webrtc';
-import { GestureHandlerRootView, Gesture, GestureDetector } from 'react-native-gesture-handler';
-import DocumentPicker from 'react-native-document-picker';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { pairingTarget } from './pairing';
 export default function App() {
-  const [hostIp, setHostIp] = useState('100.x.y.z');
+  const [hostIp, setHostIp] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [status, setStatus] = useState('Disconnected');
@@ -30,33 +29,33 @@ export default function App() {
 
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
-  // Load saved connection details on startup
+  // Clear data persisted by earlier app versions; never write pairing data.
   useEffect(() => {
-    const loadSettings = async () => {
-      try {
-        const savedIp = await AsyncStorage.getItem('savedHostIp');
-        const savedPin = await AsyncStorage.getItem('savedPinCode');
-        if (savedIp) setHostIp(savedIp);
-        if (savedPin) setPinCode(savedPin);
-      } catch (e) {
-        console.error('Failed to load settings', e);
-      }
+    const clearLegacySettings = async () => {
+      const storage = AsyncStorage as unknown as { removeItem(key: string): Promise<void> };
+      await storage.removeItem('savedPinCode');
+      await storage.removeItem('savedHostIp');
     };
-    loadSettings();
+    clearLegacySettings().catch(() => {});
   }, []);
 
+  const peerRef = useRef<RTCPeerConnection | null>(null);
+  const connectingRef = useRef(false);
   const connectToHost = async () => {
-    // Save details for next time
-    try {
-      await AsyncStorage.setItem('savedHostIp', hostIp);
-      await AsyncStorage.setItem('savedPinCode', pinCode);
-    } catch (e) {
-      console.error('Failed to save settings', e);
+    if (connectingRef.current) return;
+    const target = pairingTarget(hostIp, pinCode);
+    if (!target) {
+      setStatus('Enter a Tailscale IPv4 and the full 32-character pairing code.');
+      return;
     }
-
+    connectingRef.current = true;
+    peerRef.current?.close();
+    peerRef.current = null;
+    dataChannelRef.current = null;
     setStatus('Connecting...');
     try {
       const pc = new RTCPeerConnection({ iceServers: [] });
+      peerRef.current = pc;
 
       // Force the SDP offer to include a video media line
       pc.addTransceiver('video', { direction: 'recvonly' });
@@ -71,7 +70,7 @@ export default function App() {
             Clipboard.setString(msg.text);
             console.log('Copied text to phone clipboard from PC!');
           }
-        } catch (e) {
+        } catch {
           // ignore parsing errors
         }
       };
@@ -103,7 +102,7 @@ export default function App() {
 
       (pc as any).onconnectionstatechange = () => {
         console.log('Connection state:', pc.connectionState);
-        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (peerRef.current === pc && ['failed', 'closed'].includes(pc.connectionState)) {
           setRemoteStream(null);
           setStatus('Disconnected');
         }
@@ -127,16 +126,20 @@ export default function App() {
         }
       });
 
-      // Send to Rust host with PIN
-      const currentOffer = await pc.localDescription;
-      const response = await fetch(`http://${hostIp}:8080/offer?pin=${encodeURIComponent(pinCode)}`, {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const response = await fetch(target.url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/sdp' },
-        body: currentOffer?.sdp || offer.sdp,
-      });
+        headers: {
+          'Content-Type': 'application/sdp',
+          Authorization: `Bearer ${target.code}`,
+        },
+        signal: controller.signal,
+        body: pc.localDescription?.sdp || offer.sdp,
+      }).finally(() => clearTimeout(timer));
 
       if (!response.ok) {
-        throw new Error(`Host Agent returned HTTP ${response.status}`);
+        throw new Error('Pairing rejected');
       }
 
       const answerSdp = await response.text();
@@ -149,9 +152,16 @@ export default function App() {
 
       console.log('Remote description set. Waiting for track...');
 
-    } catch (error) {
-      console.error(error);
-      setStatus(`Connection Failed: ${error}`);
+    } catch {
+      const peer = peerRef.current;
+      peerRef.current = null;
+      dataChannelRef.current = null;
+      peer?.close();
+      setRemoteStream(null);
+      setStatus('Pairing failed. Check Tailscale and start sharing again for a new code.');
+    } finally {
+      setPinCode('');
+      connectingRef.current = false;
     }
   };
 
@@ -169,43 +179,7 @@ export default function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isLeftMenuOpen, setIsLeftMenuOpen] = useState(false);
-  const [isAppDrawerOpen, setIsAppDrawerOpen] = useState(false);
   const [isBossKeyActive, setIsBossKeyActive] = useState(false);
-
-  const beamFile = async () => {
-    try {
-      const res = await DocumentPicker.pick({
-        type: [DocumentPicker.types.allFiles],
-      });
-      const file = res[0];
-      
-      const formData = new FormData();
-      formData.append('file', {
-        uri: file.uri,
-        name: file.name,
-        type: file.type,
-      } as any);
-
-      setLastGesture(`Beaming ${file.name}...`);
-      const response = await fetch(`http://${hostIp}:8080/upload`, {
-        method: 'POST',
-        body: formData,
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        },
-      });
-
-      if (response.ok) {
-        setLastGesture(`Beamed ${file.name} successfully!`);
-      } else {
-        setLastGesture(`Failed to beam file.`);
-      }
-    } catch (err) {
-      if (!DocumentPicker.isCancel(err)) {
-        console.error(err);
-      }
-    }
-  };
 
   const toggleBossKey = () => {
     setIsBossKeyActive(!isBossKeyActive);
@@ -583,7 +557,7 @@ export default function App() {
     };
   };
 
-  const handleTerminate = (e: any) => {
+  const handleTerminate = () => {
     if (isLocked) return;
     if (startTouchRef.current?.timer) clearTimeout(startTouchRef.current.timer);
     if (startTouchRef.current?.isMousedown) {
@@ -690,9 +664,6 @@ export default function App() {
                   <TouchableOpacity onPress={() => sendGesture({ action: 'alt_tab' })} style={[styles.iconButton, dynStyles.iconBtn, { backgroundColor: 'rgba(255, 255, 255, 0.1)' }]}>
                     <Text style={[styles.iconText, dynStyles.iconText]}>↹</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={() => setIsAppDrawerOpen(!isAppDrawerOpen)} style={[styles.iconButton, dynStyles.iconBtn, { backgroundColor: isAppDrawerOpen ? 'rgba(255, 193, 7, 0.6)' : 'rgba(255, 255, 255, 0.2)' }]}>
-                    <Text style={[styles.iconText, dynStyles.iconText]}>🚀</Text>
-                  </TouchableOpacity>
 
                 </ScrollView>
               )}
@@ -745,32 +716,6 @@ export default function App() {
               )}
             </View>
           )}
-          {isAppDrawerOpen && (
-            <View style={{ position: 'absolute', bottom: isLandscape ? 80 : 100, left: 20, backgroundColor: 'rgba(30,30,30,0.95)', padding: 15, borderRadius: 12, borderWidth: 1, borderColor: '#444' }}>
-              <Text style={{color:'#aaa', marginBottom: 10, fontSize: 12, fontWeight: 'bold', alignSelf: 'center'}}>APP DRAWER</Text>
-              <TouchableOpacity style={{flexDirection: 'row', alignItems: 'center', marginBottom: 15}} onPress={() => { sendGesture({action: 'launch_app', text: 'brave'}); setIsAppDrawerOpen(false); }}>
-                <Text style={{fontSize: 20, marginRight: 10}}>🦁</Text>
-                <Text style={{color:'white', fontSize: 16, fontWeight: '500'}}>Brave</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={{flexDirection: 'row', alignItems: 'center', marginBottom: 15}} onPress={() => { sendGesture({action: 'launch_app', text: 'whatsapp'}); setIsAppDrawerOpen(false); }}>
-                <Text style={{fontSize: 20, marginRight: 10}}>💬</Text>
-                <Text style={{color:'white', fontSize: 16, fontWeight: '500'}}>WhatsApp</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={{flexDirection: 'row', alignItems: 'center', marginBottom: 15}} onPress={() => { sendGesture({action: 'launch_app', text: 'telegram'}); setIsAppDrawerOpen(false); }}>
-                <Text style={{fontSize: 20, marginRight: 10}}>✈️</Text>
-                <Text style={{color:'white', fontSize: 16, fontWeight: '500'}}>Telegram</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={{flexDirection: 'row', alignItems: 'center', marginBottom: 15}} onPress={() => { sendGesture({action: 'launch_app', text: 'vscode'}); setIsAppDrawerOpen(false); }}>
-                <Text style={{fontSize: 20, marginRight: 10}}>💻</Text>
-                <Text style={{color:'white', fontSize: 16, fontWeight: '500'}}>VS Code</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={{flexDirection: 'row', alignItems: 'center'}} onPress={() => { sendGesture({action: 'launch_app', text: 'explorer'}); setIsAppDrawerOpen(false); }}>
-                <Text style={{fontSize: 20, marginRight: 10}}>📁</Text>
-                <Text style={{color:'white', fontSize: 16, fontWeight: '500'}}>Explorer</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-          
           {isKeyboardVisible && (
             <View style={[styles.keyboardToolbar, { bottom: keyboardHeight }]}>
               <ScrollView 
@@ -814,13 +759,13 @@ export default function App() {
         // --- Tailscale Handshake UI ---
         <View style={styles.setupContainer}>
           <Text style={styles.title}>Remote Desktop Client</Text>
-          <Text style={styles.subtitle}>Direct Peer-to-Peer over Tailscale</Text>
+          <Text style={styles.subtitle}>Windows pairing over private Tailscale</Text>
           <Text style={styles.status}>Status: {status}</Text>
           <TextInput
             style={styles.input}
             value={hostIp}
             onChangeText={setHostIp}
-            placeholder="Host Tailscale IP (e.g. 100.x.y.z)"
+            placeholder="Host Tailscale IPv4"
             placeholderTextColor="#888"
             keyboardType="numbers-and-punctuation"
           />
@@ -828,11 +773,12 @@ export default function App() {
             style={styles.input}
             value={pinCode}
             onChangeText={setPinCode}
-            placeholder="4-Digit PIN"
+            placeholder="One-use pairing code"
             placeholderTextColor="#888"
-            keyboardType="number-pad"
+            autoCapitalize="none"
+            autoCorrect={false}
             secureTextEntry={true}
-            maxLength={4}
+            maxLength={32}
           />
           <Button title="Connect" onPress={connectToHost} color="#2196F3" />
         </View>

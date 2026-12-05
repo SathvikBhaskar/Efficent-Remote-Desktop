@@ -23,14 +23,20 @@ flowchart LR
 | Touch-to-pointer mapping and Android video rendering | [React Native client](MobileClient/App.tsx) |
 | Applying pointer and keyboard events on Windows | [Input adapter](host_agent/src/input_handler.rs) |
 
-The host slows its encoder loop when input is idle. That is a code-level behavior, not a measured battery saving or frame rate. Networking is intended for a trusted LAN or a private Tailscale network; Tailscale can use a relay when a direct connection is unavailable. See [Tailscale’s connection types](https://tailscale.com/docs/reference/connection-types).
+The host slows its encoder loop when input is idle. That is a code-level behavior, not a measured battery saving or frame rate.
+
+## Safety and pairing
+
+The host starts sharing only when someone at the PC clicks **Start Server**. It binds signaling to the address reported by the installed Windows Tailscale client; it does not fall back to LAN or all network interfaces. The Android client accepts only a Tailscale-range IPv4 and a new, one-use pairing code from the host. The code expires after five minutes and is not persisted or included in the request URL. Stop the host and start sharing again for a new code.
+
+Use only a private Tailscale network between devices you control. Signaling uses HTTP inside the Tailscale tunnel and has no separate application TLS. WebRTC media and input are negotiated separately; the exact live route was not verified. File transfer and remote app launch were removed. Older clones and builds are unaffected by these changes and should not be used.
 
 ## Build from source
 
 - **Windows host:** From `host_agent/`, run `cargo build --locked --release` with a Windows Rust toolchain.
 - **Android client:** Install the [React Native Android development prerequisites](https://reactnative.dev/docs/set-up-your-environment). From `MobileClient/`, run `npm ci` and then `npm run android` on a development machine with an Android SDK and test device.
 
-These commands are build entry points, not evidence that a native build or a live session passed. The app requires separate security work before it is suitable for use beyond an isolated development setup.
+These are source-build instructions. The Android release is unsigned; no public binary is offered. Do not port-forward or run this prototype on an untrusted network.
 
 ## Evidence and next milestone
 

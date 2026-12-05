@@ -1,15 +1,12 @@
 use axum::{
     routing::post,
     Router,
-    extract::{State, Query, Multipart},
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, StatusCode},
 };
-use std::collections::HashMap;
 use serde::Deserialize;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
 use webrtc::api::APIBuilder;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -37,97 +34,59 @@ pub struct GesturePayload {
 #[derive(Clone)]
 pub struct ServerState {
     pub input_handler: Arc<Mutex<InputHandler>>,
-    pub pin: String,
+    pairing: Arc<crate::pairing::Pairing>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 pub struct WebRtcSignalingServer;
 
 impl WebRtcSignalingServer {
     pub async fn start(
-        input_handler: Arc<Mutex<InputHandler>>, 
-        pin: String,
+        listener: std::net::TcpListener,
+        input_handler: Arc<Mutex<InputHandler>>,
+        code: String,
         cancel_token: tokio_util::sync::CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let state = ServerState { input_handler, pin };
-        
+        let state = ServerState {
+            input_handler,
+            pairing: Arc::new(crate::pairing::Pairing::new(code)),
+            cancel: cancel_token.clone(),
+        };
         let app = Router::new()
             .route("/offer", post(Self::handle_offer))
-            .route("/upload", post(Self::handle_upload))
+            .layer(DefaultBodyLimit::max(64 * 1024))
             .with_state(state);
 
-        let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
-        println!("Embedded signaling server listening on http://{}", addr);
-
-        let socket = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )?;
-        socket.set_reuse_address(true)?;
-        socket.bind(&addr.into())?;
-        socket.listen(1024)?;
-        let std_listener: std::net::TcpListener = socket.into();
-        std_listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(std_listener)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 cancel_token.cancelled().await;
             })
             .await?;
-
         Ok(())
-    }
-
-    pub async fn handle_upload(mut multipart: Multipart) -> Result<String, axum::http::StatusCode> {
-        while let Ok(Some(mut field)) = multipart.next_field().await {
-            let file_name = field.file_name().unwrap_or("beamed_file").to_owned();
-            let mut desktop_path = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
-            desktop_path.push_str("\\Desktop\\");
-            desktop_path.push_str(&file_name);
-
-            match File::create(&desktop_path).await {
-                Ok(mut f) => {
-                    while let Ok(Some(chunk)) = field.chunk().await {
-                        if let Err(_) = f.write_all(&chunk).await {
-                            break;
-                        }
-                    }
-                    println!("Saved beamed file to {}", desktop_path);
-                }
-                Err(e) => {
-                    eprintln!("Failed to create file on Desktop: {}", e);
-                }
-            }
-        }
-        Ok("Success".to_string())
     }
 
     async fn handle_offer(
         State(state): State<ServerState>,
-        Query(params): Query<HashMap<String, String>>,
+        headers: HeaderMap,
         offer_sdp: String,
-    ) -> Result<String, (axum::http::StatusCode, String)> {
-        
-        if params.get("pin") != Some(&state.pin) {
-            println!("Connection rejected: Invalid PIN provided.");
-            return Err((axum::http::StatusCode::UNAUTHORIZED, "Invalid PIN".to_string()));
+    ) -> Result<String, StatusCode> {
+        let code = headers.get(header::AUTHORIZATION)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "));
+        if state.cancel.is_cancelled()
+            || !code.is_some_and(|value| state.pairing.accept(value))
+        {
+            return Err(StatusCode::UNAUTHORIZED);
         }
 
         println!("Received WebRTC offer!");
         crate::STREAM_PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::FORCE_KEYFRAME.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        println!("--- SDP OFFER ---");
-        for line in offer_sdp.lines() {
-            if line.starts_with("m=video") || line.starts_with("a=rtpmap") || line.starts_with("a=fmtp") {
-                println!("{}", line);
-            }
-        }
-        println!("-----------------");
-
         // 1. Initialize the WebRTC API with H264 codec
         let mut m = MediaEngine::default();
-        m.register_default_codecs().unwrap();
+        m.register_default_codecs().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let api = APIBuilder::new().with_media_engine(m).build();
 
         let config = RTCConfiguration {
@@ -136,13 +95,16 @@ impl WebRtcSignalingServer {
         };
 
         // 2. Create Peer Connection
-        let peer_connection = Arc::new(api.new_peer_connection(config).await.unwrap());
+        let peer_connection = Arc::new(api.new_peer_connection(config).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
 
+        let session_cancel = state.cancel.clone();
+        let input_cancel = state.cancel.clone();
         // 3. Data Channel handler (gestures from phone)
         peer_connection.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
             println!("New DataChannel {} {}", d.label(), d.id());
 
             let input_handler_clone = Arc::clone(&state.input_handler);
+            let channel_cancel = input_cancel.clone();
 
             Box::pin(async move {
                 d.on_open(Box::new(move || {
@@ -161,8 +123,11 @@ impl WebRtcSignalingServer {
                 }));
 
                 let d_clone = Arc::clone(&d);
-                d.on_message(Box::new(move |msg: DataChannelMessage| {
+                d.on_message(Box::new(move |msg: DataChannelMessage| -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
                     let d_for_task = Arc::clone(&d_clone);
+                    if channel_cancel.is_cancelled() {
+                        return Box::pin(async {});
+                    }
                     let msg_str = String::from_utf8(msg.data.to_vec()).unwrap_or_default();
                     // println!("Received raw WebRTC data: {}", msg_str); // DIAGNOSTIC PRINT
 
@@ -184,8 +149,10 @@ impl WebRtcSignalingServer {
                                 // Keep-alive ping, activity time is updated above
                             } else {
                                 let handler = Arc::clone(&input_handler_clone);
+                                let task_cancel = channel_cancel.clone();
                                 tokio::spawn(async move {
                                     let mut h = handler.lock().await;
+                                    if task_cancel.is_cancelled() { return; }
                                     match gesture.action.as_str() {
                                     "move" => {
                                         if let (Some(x), Some(y)) = (gesture.x, gesture.y) {
@@ -207,11 +174,6 @@ impl WebRtcSignalingServer {
                                 "scroll" => {
                                     if let Some(y) = gesture.y {
                                         h.scroll(y as i32);
-                                    }
-                                }
-                                "launch_app" => {
-                                    if let Some(app) = &gesture.text {
-                                        h.launch_app(app);
                                     }
                                 }
                                 "toggle_boss_key" => {
@@ -300,7 +262,48 @@ impl WebRtcSignalingServer {
         let rtp_sender = peer_connection
             .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await
-            .unwrap();
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        // 6. Monitor connection state
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
+        peer_connection.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+            println!("Peer Connection State: {}", s);
+            // NOTE: Do NOT treat Disconnected as fatal. On mobile networks, WebRTC goes
+            // Disconnected temporarily (network hiccup, phone screen dim, etc.) and then
+            // self-recovers to Connected. Treating Disconnected as fatal would drop the
+            // session before WebRTC has a chance to reconnect the ICE path.
+            if s == RTCPeerConnectionState::Failed || s == RTCPeerConnectionState::Closed {
+                let _ = done_tx.try_send(());
+            }
+            Box::pin(async {})
+        }));
+
+        // 7. Parse the offer, create answer, gather ICE
+        let negotiated = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let session_desc = RTCSessionDescription::offer(offer_sdp)
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            peer_connection.set_remote_description(session_desc).await
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            let answer = peer_connection.create_answer(None).await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut gather_complete = peer_connection.gathering_complete_promise().await;
+            peer_connection.set_local_description(answer).await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let _ = gather_complete.recv().await;
+            peer_connection.local_description().await.map(|desc| desc.sdp)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+        }).await;
+        let sdp_answer = match negotiated {
+            Ok(Ok(value)) => value,
+            Ok(Err(status)) => {
+                let _ = peer_connection.close().await;
+                return Err(status);
+            }
+            Err(_) => {
+                let _ = peer_connection.close().await;
+                return Err(StatusCode::GATEWAY_TIMEOUT);
+            }
+        };
 
         // 4.5 Listen for RTCP packets (PLI / NACK) and force Keyframes
         tokio::spawn(async move {
@@ -316,16 +319,22 @@ impl WebRtcSignalingServer {
         });
 
         // 5. Spawn video pump from broadcast channel → WebRTC track
+        let peer_done = tokio_util::sync::CancellationToken::new();
         let maybe_rx = crate::VIDEO_SENDER.get()
             .and_then(|lock| lock.lock().ok())
             .and_then(|guard| guard.as_ref().map(|tx| tx.subscribe()));
         if let Some(mut rx) = maybe_rx {
             let track_clone = Arc::clone(&video_track);
 
+            let video_done = peer_done.clone();
             tokio::spawn(async move {
                 let mut was_failing = false;
                 loop {
-                    match rx.recv().await {
+                    let received = tokio::select! {
+                        _ = video_done.cancelled() => break,
+                        result = rx.recv() => result,
+                    };
+                    match received {
                         Ok(frame_data) => {
                             let sample = webrtc::media::Sample {
                                 data: bytes::Bytes::from(frame_data),
@@ -359,41 +368,13 @@ impl WebRtcSignalingServer {
             });
         }
 
-        // 6. Monitor connection state
-        let pc_for_monitor = Arc::clone(&peer_connection);
-        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
-        peer_connection.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
-            println!("Peer Connection State: {}", s);
-            // NOTE: Do NOT treat Disconnected as fatal. On mobile networks, WebRTC goes
-            // Disconnected temporarily (network hiccup, phone screen dim, etc.) and then
-            // self-recovers to Connected. Treating Disconnected as fatal would drop the
-            // session before WebRTC has a chance to reconnect the ICE path.
-            if s == RTCPeerConnectionState::Failed || s == RTCPeerConnectionState::Closed {
-                let _ = done_tx.try_send(());
-            }
-            Box::pin(async {})
-        }));
-
-        // 7. Parse the offer, create answer, gather ICE
-        let session_desc = RTCSessionDescription::offer(offer_sdp).unwrap();
-        peer_connection.set_remote_description(session_desc).await.unwrap();
-
-        let answer = peer_connection.create_answer(None).await.unwrap();
-        let mut gather_complete = peer_connection.gathering_complete_promise().await;
-        peer_connection.set_local_description(answer).await.unwrap();
-        let _ = gather_complete.recv().await;
-
-        let local_desc = peer_connection.local_description().await.unwrap();
-        let sdp_answer = local_desc.sdp.clone();
-
-        // CRITICAL: Keep the peer_connection alive for the duration of the session.
         tokio::spawn(async move {
-            // Hold the Arc alive until disconnected
-            let _pc = peer_connection;
-            let _monitor = pc_for_monitor;
-            // Park this task until the state change monitor notifies us of a disconnect
-            let _ = done_rx.recv().await;
-            println!("Peer connection dropped. Cleaning up session.");
+            tokio::select! {
+                _ = done_rx.recv() => {},
+                _ = session_cancel.cancelled() => {},
+            }
+            peer_done.cancel();
+            let _ = peer_connection.close().await;
         });
 
         Ok(sdp_answer)
